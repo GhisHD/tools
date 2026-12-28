@@ -1,209 +1,202 @@
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
-#include <fcntl.h>
 
-#define MAX_SEARCH 100
-#define SAVED_SIZE 4096
+#define OUTPUT_LIMIT (64 * 1024)
+#define TIMEOUT_MS 100000
 
-// Block waiting for input from fd
-void block(int fd)
+static int64_t now_ms(void)
 {
-	fd_set fds;
-	struct timeval tv;
-
-	FD_ZERO(&fds);
-	FD_SET(fd, &fds);
-	tv.tv_sec = 100;
-
-	select(fd+1, &fds, NULL, NULL, &tv);
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+		return -1;
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-// Receive characters from fd waiting for search_str, return string
-// containing total output until that point.  The returned string
-// is statically allocated so does not need to be free'd
-//
-char * wait(int fd, char * search_str)
+static int ready(int fd, short events, int64_t deadline)
 {
-	char buf[MAX_SEARCH * 2];
-	int bytes, offs = 0;
-	int i, found = 0;
-	static char *saved = NULL;
-	static long saved_size;
-	int buf_pos = 0;
-
-	if(saved == NULL)
-	{
-		saved = malloc(SAVED_SIZE);
-		saved_size = SAVED_SIZE;
+	struct pollfd port = { .fd = fd, .events = events };
+	for (;;) {
+		int64_t now = now_ms();
+		if (now < 0)
+			return -1;
+		if (now >= deadline) {
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		int rc = poll(&port, 1, (int)(deadline - now));
+		if (rc > 0) {
+			if (port.revents & events)
+				return 0;
+			errno = EIO;
+			return -1;
+		}
+		if (rc < 0 && errno != EINTR)
+			return -1;
 	}
+}
 
-	do
-	{
-		do
-		{
-			bytes = read(fd, buf + offs, MAX_SEARCH * 2 - offs);
-			if(bytes == -1)
-				block(fd);
+/* Stop exactly at the prompt so the next phase can read remaining input.
+ * The size and the deadline apply to the entire exchange, including retries. */
+static char *read_until(int fd, const char *prompt, int timeout_ms)
+{
+	static char output[OUTPUT_LIMIT + 1];
+	size_t used = 0, len = strlen(prompt);
+	int64_t start = now_ms();
+	if (start < 0)
+		return NULL;
+	while (used < OUTPUT_LIMIT) {
+		char ch;
+		if (ready(fd, POLLIN, start + timeout_ms) < 0)
+			return NULL;
+		ssize_t n = read(fd, &ch, 1);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (n <= 0) {
+			if (n == 0)
+				errno = EPIPE;
+			return NULL;
 		}
-		while(bytes == -1);
-
-		for(i = 0; i < bytes; i++)
-		{
-			fputc(*(buf+offs+i), stdout);
-			if(buf_pos == saved_size)
-			{
-				// If we run out of space in our saved buffer then double
-				// the buffer size, simple solution
-				saved = realloc(saved, saved_size * 2);
-				saved_size *= 2;
-			}
-			// get rid of \r\n to match the written data
-			if(*(buf+offs+i) != '\r')
-				saved[buf_pos++] = *(buf+offs+i);
+		if (ch == '\r')
+			continue;
+		if (ch == '\0') {
+			errno = EPROTO;
+			return NULL;
 		}
-		saved[buf_pos] = '\0';
-
-		*(buf + offs + bytes) = '\0';
-		// Read in up to 2 x max search size, search for the string if it's not
-		// there then copy down the top half to the bottom.  This handles the case
-		// where you have the search string crossing the buffer length...
-		if(strstr(buf, search_str))
-			found = 1;
-		offs += bytes;
-		if(offs > MAX_SEARCH)
-		{
-			memcpy(buf, buf + offs - MAX_SEARCH, MAX_SEARCH);
-			offs=0;
+		output[used++] = ch;
+		if (used >= len && !memcmp(output + used - len, prompt, len)) {
+			output[used - len] = '\0';
+			return output;
 		}
 	}
-	while(!found);
-
-	return saved;
+	errno = EMSGSIZE;
+	return NULL;
 }
 
-int writes(int fd, char *str)
+static int send_bytes(int fd, const char *s, size_t remaining)
 {
-	return write(fd, str, strlen(str));
+	int64_t start = now_ms();
+	if (start < 0)
+		return -1;
+	while (remaining) {
+		if (ready(fd, POLLOUT, start + TIMEOUT_MS) < 0)
+			return -1;
+		ssize_t n = write(fd, s, remaining);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (n <= 0) {
+			if (!n)
+				errno = EPIPE;
+			return -1;
+		}
+		s += n;
+		remaining -= (size_t)n;
+	}
+	return 0;
 }
 
-// Switch into standard serial mode
-// stdin -> serial out 
-// serial in -> stdout
-void serial_mode(int fd)
+static int send_line(int fd, const char *s)
 {
-	int bytes;
+	if (send_bytes(fd, s, strlen(s)) < 0)
+		return -1;
+	return send_bytes(fd, "\n", 1);
+}
+
+static int serial_mode(int fd)
+{
+	struct pollfd ports[] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
 	char buf[256];
-	
-	while(1)
-	{
-		fd_set fds;
-
-		FD_ZERO(&fds);
-		FD_SET(fd, &fds);
-		FD_SET(fileno(stdin), &fds);
-
-		// Wait for input from either serial or stdin
-		if(select(fd+1, &fds, NULL, NULL, NULL) < 0)
-		{
-			return;
+	for (;;) {
+		int rc = poll(ports, 2, -1);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
 		}
-		
-		if(FD_ISSET(fd, &fds))
-		{
-			bytes = read(fd, buf, sizeof(buf));
-			if(bytes > 0)
-				write(fileno(stdout), buf, bytes);
-		}
-		
-		if(FD_ISSET(fileno(stdin), &fds))
-		{
-			bytes = read(fileno(stdin), buf, sizeof(buf));
-			if(bytes > 0)
-				write(fd, buf, bytes);
+		for (int i = 0; i < 2; i++) {
+			if (!ports[i].revents)
+				continue;
+			if (!(ports[i].revents & POLLIN))
+				return (ports[i].revents & (POLLERR | POLLNVAL)) ? -1 : 0;
+			ssize_t n = read(ports[i].fd, buf, sizeof(buf));
+			if (n < 0 && (errno == EINTR || errno == EAGAIN))
+				continue;
+			if (n <= 0)
+				return n < 0 ? -1 : 0;
+			if (send_bytes(i ? fd : STDOUT_FILENO, buf, (size_t)n) < 0)
+				return -1;
 		}
 	}
-	
 }
 
-// The lsusb test just checks for the correct number of devices, for
-// model A it should just be the root hub (since the host is plugged)
-// into it...
-int lsusb_test(char *str)
+static int lsusb_test(const char *text)
 {
-	int device_count = 0;
-	char *p;
-	
-	for(p = str; (p = strstr(p, "Device")) != NULL; p++)
-		device_count++;
-		
-	if(device_count == 1)
-		return 0;
-		
-	return -1;
+	int devices = 0;
+	for (const char *p = text; (p = strstr(p, "Device")) != NULL; p++)
+		devices++;
+	return devices == 1 ? 0 : -1;
 }
 
-typedef int (* test_check) (char *reponse);
+struct test_case {
+	const char *command;
+	const char *expected;
+	int (*check)(const char *);
+};
 
-struct test_set_s {
-	char *instr;
-	char *response;
-	test_check check_result;
-} test_set[] = 
-	{
-			{ "lsusb", NULL, lsusb_test },
-	};
-
-int main(int argc, char * argv[])
+static int check_response(const struct test_case *test, const char *output)
 {
-	int fd;
-	char *str;
-	int i;
-	int device = 0;
+	/* Echo is optional. Only remove a complete command line when present. */
+	size_t len = strlen(test->command);
+	if (strncmp(output, test->command, len) == 0 && output[len] == '\n')
+		output += len + 1;
+	if (test->expected)
+		return strcmp(output, test->expected);
+	return test->check(output);
+}
 
-	fd = open("/dev/ttyAMA0", O_RDWR | O_NOCTTY | O_NONBLOCK);
-	if(fd == -1)
-	{
-		printf("Failed to open /dev/ttyAMA0\n");
-		exit(-1);
+int main(void)
+{
+	static const struct test_case cases[] = {{"lsusb", NULL, lsusb_test}};
+	const char *login = getenv("UUT_LOGIN"), *password = getenv("UUT_PASSWORD");
+	if (!login || !*login || !password || strpbrk(login, "\r\n") || strpbrk(password, "\r\n")) {
+		fputs("Set single-line UUT_LOGIN and UUT_PASSWORD for the local fixture.\n", stderr);
+		return EXIT_FAILURE;
 	}
+	int fd = open("/dev/ttyAMA0", O_RDWR | O_NOCTTY | O_NONBLOCK);
+	if (fd < 0) {
+		perror("open /dev/ttyAMA0");
+		return EXIT_FAILURE;
+	}
+	int failed = 0;
+	if (!read_until(fd, "login:", TIMEOUT_MS) || send_line(fd, login) < 0 ||
+	    !read_until(fd, "Password:", TIMEOUT_MS) || send_line(fd, password) < 0 ||
+	    !read_until(fd, "$", TIMEOUT_MS))
+		goto error;
 
-	// Wait until there is something to read from the serial port
-	block(fd);
-
-	// Wait for the string login: skipping everything else
-	wait(fd, "login:");
-
-	// Output the string root with a carriage return
-	writes(fd, "root\n");
-
-	wait(fd, "Password:");
-
-	writes(fd, "raspberry\n");
-
-	wait(fd, "$");
-
-	for(i = 0; i < sizeof(test_set) / sizeof(*test_set); i++)
-	{
-		int result;
-		
-		// Send the test command to the UUT
-		writes(fd, test_set[i].instr);
-		
-		// Wait for the $ (meaning the end of the command) and return all the
-		// string output, this can be huge if needs be
-		str = wait(fd, "$") + strlen(test_set[i].instr);
-		if(test_set[i].response)
-			if(strcmp(test_set[i].response, str))
-				result = 0;
-			else
-				result = 1;
-		else
-			result = test_set[i].check_result(str);
-		
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+		if (send_line(fd, cases[i].command) < 0)
+			goto error;
+		char *output = read_until(fd, "$", TIMEOUT_MS);
+		if (!output)
+			goto error;
+		int result = check_response(&cases[i], output);
 		printf("TEST_RESULT: %s\n", result ? "FAILED" : "PASSED");
+		fflush(stdout);
+		failed |= result != 0;
 	}
-
-	serial_mode(fd);
+	if (serial_mode(fd) < 0)
+		goto error;
+	close(fd);
+	return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+error:
+	perror("serial exchange");
+	close(fd);
+	return EXIT_FAILURE;
 }

@@ -28,32 +28,18 @@ To build the test code just use make
 $ make
 ```
 
-## What does it do?
+## Running the local test fixture
 
-There are a number of important functions defined in the test code in main.c
+Pass the unit's single-line login and password through the test harness
+environment variables UUT_LOGIN and UUT_PASSWORD. Supply them to the child
+process running test_code. The program fails before opening the serial port
+if either is missing. Avoid printing the environment or checking secrets
+into the repository.
 
-```
-char * wait(int fd, char *string);
-```
+Each serial prompt has a 100-second deadline and a 64 KiB output limit.
+The harness sends a complete command line, handles optional command echo
+and reports the result of each test. The sample expects one USB device.
+An unsuccessful check returns a failing exit status after the interactive
+session ends.
 
-This function waits for the string (string) to come in from the file descriptor fd.  On return it returns a pointer
-to a static buffer containing all of the text received up to and including the search string.
-
-So you can do something like:
-
-```
-str = wait(fd, "login:");
-writes(fd, "root\n");
-wait(fd, "Password:");
-writes(fd, "raspberry");
-```
-
-This will then log into the Linux system...
-
-For further testing then you can add functionality to the test_set structure, the first entry in the structure
-is the instruction to send to the UUT, the second entry is a string to match the output against and the
-third entry is a function to call to test the output of the test.  You only need to provide the string or the test
-function not both (the lsusb example provides a function to search for and count the number of "DEVICE" strings
-to count the number of devices.  This will only actually work of course if you''ve unplugged the UUT and plugged
-in a device (or forced the switch on the compute module to switch back to host mode)
-
+Run `make check` for local socket-based tests without a device or credentials.

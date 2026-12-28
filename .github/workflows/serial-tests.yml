@@ -1,0 +1,19 @@
+name: Serial fixture
+on:
+  pull_request:
+    paths: ['test_code/**', '.github/workflows/serial-tests.yml']
+  push:
+    branches: [master]
+    paths: ['test_code/**', '.github/workflows/serial-tests.yml']
+permissions:
+  contents: read
+jobs:
+  serial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: test_code
+      - run: make -C test_code test_code check CFLAGS="-std=c11 -O2 -Wall -Wextra -Wpedantic -Werror"
